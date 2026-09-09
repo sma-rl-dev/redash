@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Redash tester-env CLI (prospect stage; lives in .work/prospects/redash).
+# Compose overlay builds server/scheduler/worker from editable source with a
+# full frontend build, plus pinned postgres/redis deps.
+
+IMAGE_NAME="${IMAGE_TAG:-tester-env-redash:dev}"
+RUN_SUFFIX="${RUN_ID:+-${RUN_ID}}"
+PROJECT="tester-env-redash${RUN_SUFFIX}"
+PORT="${PORT:-5001}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ADMIN_EMAIL="${REDASH_ADMIN_EMAIL:-admin@example.com}"
+ADMIN_NAME="${REDASH_ADMIN_NAME:-Admin}"
+ADMIN_PASSWORD="${REDASH_ADMIN_PASSWORD:-adminadmin123}"
+# Default pools on this host are exhausted, so each run gets its own /24
+# derived deterministically from RUN_ID (default run keeps 10.201.0.0/24).
+if [[ -z "${RUN_ID:-}" || "${RUN_ID}" == "default" ]]; then
+  OCTET=0
+else
+  OCTET=$(( $(printf '%s' "$RUN_ID" | cksum | cut -d' ' -f1) % 250 + 1 ))
+fi
+SUBNET="${SUBNET:-10.201.${OCTET}.0/24}"
+
+usage() {
+  cat <<'EOF'
+Usage: ./tester-env [--run-id ID] [--port PORT] <command>
+
+Commands: deploy, reset, stop, status, logs, seed, verify, help
+deploy builds editable source (full frontend build), creates DB tables,
+  and creates deterministic admin (admin@example.com / adminadmin123).
+seed loads deterministic fixture data via the REST API (seed-engineer owned).
+verify checks the login page serves, form login works, and seed state is present.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run-id) RUN_SUFFIX="-$2"; PROJECT="tester-env-redash${RUN_SUFFIX}"; export RUN_ID="$2"; OCTET=$(( $(printf '%s' "$2" | cksum | cut -d' ' -f1) % 250 + 1 )); SUBNET="10.201.${OCTET}.0/24"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+
+compose() {
+  IMAGE_NAME="$IMAGE_NAME" HOST_PORT="$PORT" SUBNET="$SUBNET" docker compose --project-name "$PROJECT" --file "$SCRIPT_DIR/docker-compose.tester-env.yml" "$@"
+}
+
+wait_http() {
+  local url="$1" tries="${2:-120}"
+  for _ in $(seq 1 "$tries"); do
+    if curl --fail --silent --output /dev/null "$url"; then return 0; fi
+    sleep 5
+  done
+  return 1
+}
+
+deploy() {
+  echo "==> Building editable source as $IMAGE_NAME (full frontend build; slow first time)"
+  compose build server scheduler worker
+  echo "==> Starting postgres + redis"
+  compose up --detach postgres redis
+  echo "==> Creating database tables"
+  for _ in $(seq 1 30); do
+    if compose run --rm server create_db >/dev/null 2>&1; then break; fi
+    sleep 5
+  done
+  echo "==> Starting redash services"
+  compose up --detach server scheduler worker
+  echo "==> Waiting for http://localhost:$PORT/login"
+  if ! wait_http "http://localhost:$PORT/login"; then compose logs --tail=100; return 1; fi
+  echo "==> Creating deterministic admin user $ADMIN_EMAIL"
+  compose exec --no-TTY server /app/manage.py users create_root "$ADMIN_EMAIL" "$ADMIN_NAME" --password "$ADMIN_PASSWORD" --org default 2>&1 | tail -3 || true
+  compose exec --no-TTY server /app/manage.py users password "$ADMIN_EMAIL" "$ADMIN_PASSWORD" 2>&1 | tail -2 || true
+  echo "==> Ready: http://localhost:$PORT/ ($ADMIN_EMAIL / $ADMIN_PASSWORD)"
+}
+
+do_seed() {
+  wait_http "http://localhost:$PORT/login" 24
+  echo "==> Loading fixture table seed_sales (18 fixed rows)"
+  compose exec --no-TTY postgres psql -U postgres -f - < "$SCRIPT_DIR/seed_fixtures/sales.sql" | tail -2
+  echo "==> Seeding via REST API as $ADMIN_EMAIL"
+  python3 "$SCRIPT_DIR/seed_fixtures/seed.py" --base-url "http://localhost:$PORT" --email "$ADMIN_EMAIL" --password "$ADMIN_PASSWORD"
+}
+
+do_verify() {
+  wait_http "http://localhost:$PORT/login" 24
+  echo "==> Checking login page serves"
+  curl --fail --silent "http://localhost:$PORT/login" | grep -qi "redash" || { echo "verify FAILED: no redash login page"; return 1; }
+  echo "==> Checking form login as $ADMIN_EMAIL"
+  local jar; jar="$(mktemp)"; trap 'rm -f "$jar" /tmp/redash-login.html' RETURN
+  curl --fail --silent -c "$jar" "http://localhost:$PORT/login" -o /tmp/redash-login.html
+  local token; token="$(grep -o 'csrf_token" value="[^"]*"' /tmp/redash-login.html | head -1 | cut -d'"' -f3)"
+  curl --fail --silent -c "$jar" -b "$jar" -o /dev/null -w "%{http_code}\n" -X POST "http://localhost:$PORT/login" \
+    --data-urlencode "email=$ADMIN_EMAIL" --data-urlencode "password=$ADMIN_PASSWORD" --data-urlencode "csrf_token=$token" | grep -q "302" || { echo "verify FAILED: login did not redirect"; return 1; }
+  curl --fail --silent -b "$jar" -o /dev/null "http://localhost:$PORT/"
+  echo "==> verify OK: login works at http://localhost:$PORT/"
+  # Seed-state assertions (deterministic names/counts; ids may vary across cycles)
+  local fail=0
+  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/data_sources" | grep -q "Sales Warehouse" || { echo "verify FAILED: Sales Warehouse data source missing"; fail=1; }
+  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Monthly Revenue by Region" || { echo "verify FAILED: Monthly Revenue by Region query missing"; fail=1; }
+  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Orders Missing Region" || { echo "verify FAILED: edge-case query missing"; fail=1; }
+  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/dashboards" | grep -q "Q1 Sales Overview" || { echo "verify FAILED: Q1 Sales Overview dashboard missing"; fail=1; }
+  # Q1 query must have a 9-row latest result attached
+  local qid rid rows
+  qid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(r['id'] for r in d['results'] if r['name']=='Monthly Revenue by Region'))")"
+  rid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$qid" | python3 -c "import json,sys; print(json.load(sys.stdin)['latest_query_data_id'])")"
+  rows="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/query_results/$rid" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['query_result']['data']['rows']))")"
+  [ "$rows" = "9" ] || { echo "verify FAILED: expected 9 monthly rows, got $rows"; fail=1; }
+  [ "$fail" = 0 ] || return 1
+  echo "==> verify OK: seed state present (Sales Warehouse, 2 queries, Q1 Sales Overview, 9 monthly rows)"
+}
+
+case "${1:-help}" in
+  deploy) deploy ;;
+  reset) echo "==> Removing only $PROJECT containers and volumes (image kept)"; compose down --volumes --remove-orphans ;;
+  stop) echo "==> Stopping only $PROJECT containers (data kept)"; compose stop ;;
+  status) compose ps ;;
+  logs) compose logs --follow ;;
+  seed) do_seed ;;
+  verify) do_verify ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac

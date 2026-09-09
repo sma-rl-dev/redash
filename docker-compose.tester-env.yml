@@ -1,0 +1,65 @@
+# Tester-env deployment overlay for Redash (prospect stage).
+# Lives in .work/prospects/redash; moves into the fork root on acceptance.
+# Production-like build from editable source: full frontend build
+# (upstream dev compose defaults skip_frontend_build=true, which ships
+# empty index.html). Postgres + redis are pinned dependency images;
+# server/scheduler/worker all build from ./Dockerfile (editable source).
+name: tester-env-redash
+
+services:
+  server: &redash-app
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Empty string => full frontend (yarn) build. Do NOT set to "true".
+        skip_frontend_build: ""
+    image: ${IMAGE_NAME:-tester-env-redash:dev}
+    command: server
+    depends_on:
+      - postgres
+      - redis
+    ports:
+      - "${HOST_PORT:-5001}:5000"
+    environment:
+      REDASH_HOST: "http://localhost:${HOST_PORT:-5001}"
+      REDASH_LOG_LEVEL: "INFO"
+      REDASH_REDIS_URL: "redis://redis:6379/0"
+      REDASH_DATABASE_URL: "postgresql://postgres@postgres/postgres"
+      REDASH_RATELIMIT_ENABLED: "false"
+      REDASH_ENFORCE_CSRF: "true"
+      # Pinned deterministic secrets so reruns behave identically.
+      REDASH_COOKIE_SECRET: "tester-env-redash-cookie-secret-0123456789abcdef"
+      REDASH_SECRET_KEY: "tester-env-redash-secret-key-0123456789abcdef"
+      REDASH_MAIL_DEFAULT_SENDER: "redash@example.com"
+      REDASH_GUNICORN_TIMEOUT: 60
+      PYTHONUNBUFFERED: 1
+  scheduler:
+    <<: *redash-app
+    command: scheduler
+    ports: []
+    depends_on:
+      - server
+  worker:
+    <<: *redash-app
+    command: worker
+    ports: []
+    depends_on:
+      - server
+  redis:
+    image: redis:7-alpine
+    restart: "no"
+  postgres:
+    image: postgres:18-alpine
+    command: "postgres -c fsync=off -c full_page_writes=off -c synchronous_commit=OFF"
+    restart: "no"
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: "trust"
+
+networks:
+  default:
+    ipam:
+      config:
+        # Default pools on this host are exhausted; SUBNET exported by
+        # tester-env is derived deterministically from RUN_ID.
+        - subnet: ${SUBNET:-10.201.0.0/24}

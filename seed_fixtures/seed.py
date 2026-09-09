@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Deterministic tester-env seed for Redash (prospect stage).
+
+Creates, via the running server's REST API (session auth as admin):
+  data source "Sales Warehouse" (pg -> compose postgres, trust auth, user postgres)
+  query "Monthly Revenue by Region" (published, grouped monthly totals)
+  query "Orders Missing Region (edge case)" (published, returns 0 rows by design)
+  dashboard "Q1 Sales Overview" (published, chart + table widgets)
+
+Idempotent after reset (fresh DB: exact same ids/names). Re-running without
+reset is also safe: existing objects are found by name and updated in place,
+never duplicated.
+
+Usage: seed.py --base-url http://localhost:5001 --email admin@example.com --password adminadmin123
+"""
+import argparse
+import hashlib
+import json
+import re
+import sys
+import time
+import urllib.request
+import urllib.parse
+import http.cookiejar
+
+
+Q1_SQL = (
+    "SELECT date_trunc('month', ordered_on) AS month, region, SUM(amount) AS total "
+    "FROM seed_sales GROUP BY 1, 2 ORDER BY 1, 2"
+)
+Q2_SQL = "SELECT * FROM seed_sales WHERE region IS NULL"
+
+CHART_OPTIONS = {
+    "globalSeriesType": "column",
+    "sortX": True,
+    "legend": {"enabled": True},
+    "yAxis": [{"type": "linear"}],
+    "xAxis": {"type": "datetime", "labels": {"enabled": True}},
+    "series": {"stacking": None},
+    "seriesOptions": {"total": {"type": "column", "yAxis": 0, "zIndex": 0, "index": 0}},
+    "columnMapping": {"month": "x", "total": "y", "region": "series"},
+}
+
+
+class Client:
+    def __init__(self, base):
+        self.base = base.rstrip("/")
+        self.cj = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+
+    def _req(self, method, path, data=None):
+        body = json.dumps(data).encode() if data is not None else None
+        r = urllib.request.Request(self.base + path, data=body, method=method)
+        if body is not None:
+            r.add_header("Content-Type", "application/json")
+        try:
+            with self.opener.open(r, timeout=60) as resp:
+                raw = resp.read().decode()
+                return resp.status, json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            try:
+                return e.code, json.loads(raw) if raw else None
+            except Exception:
+                return e.code, {"raw": raw}
+
+    def get(self, path):
+        return self._req("GET", path)
+
+    def post(self, path, data):
+        return self._req("POST", path, data)
+
+    def login(self, email, password):
+        with self.opener.open(self.base + "/login", timeout=30) as resp:
+            html = resp.read().decode()
+        m = re.search(r'csrf_token" value="([^"]+)"', html)
+        token = m.group(1) if m else ""
+        payload = urllib.parse.urlencode(
+            {"email": email, "password": password, "csrf_token": token}
+        ).encode()
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        no_redir = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cj), NoRedirect
+        )
+        r = urllib.request.Request(self.base + "/login", data=payload, method="POST")
+        try:
+            with no_redir.open(r, timeout=30) as resp:
+                code = resp.status
+        except urllib.error.HTTPError as e:
+            code = e.code
+        if code not in (301, 302, 303):
+            raise SystemExit("login failed, status=%s" % code)
+
+
+def find_by_name(items, name):
+    for it in items:
+        if it.get("name") == name:
+            return it
+    return None
+
+
+def wait_job(client, job_id, tries=60):
+    for _ in range(tries):
+        code, job = client.get("/api/jobs/%s" % job_id)
+        if code != 200:
+            raise SystemExit("job lookup failed: %s %s" % (code, job))
+        st = job["job"]["status"]
+        if st == 3:  # success
+            return job["job"]
+        if st == 4:  # error
+            raise SystemExit("query execution failed: %s" % job["job"].get("error"))
+        time.sleep(3)
+    raise SystemExit("query execution timed out (job %s)" % job_id)
+
+
+def run_and_attach(client, ds_id, sql, query_id=None, max_age=0):
+    """Execute SQL through the worker; optionally attach result to a query."""
+    code, res = client.post(
+        "/api/query_results",
+        {
+            "data_source_id": ds_id,
+            "query": sql,
+            "max_age": max_age,
+            "query_id": query_id or "adhoc",
+        },
+    )
+    if code != 200:
+        raise SystemExit("query_results failed: %s %s" % (code, res))
+    job = res["job"]
+    if job["status"] == 3:
+        return job.get("query_result_id")
+    return wait_job(client, job["id"]).get("query_result_id")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", required=True)
+    ap.add_argument("--email", required=True)
+    ap.add_argument("--password", required=True)
+    args = ap.parse_args()
+
+    c = Client(args.base_url)
+    c.login(args.email, args.password)
+
+    # 1. Data source (trust auth: user postgres, no password -> omit user/password)
+    code, ds_list = c.get("/api/data_sources")
+    assert code == 200, ds_list
+    ds = find_by_name(ds_list, "Sales Warehouse")
+    ds_opts = {"host": "postgres", "port": 5432, "user": "postgres", "dbname": "postgres"}
+    if ds is None:
+        code, ds = c.post(
+            "/api/data_sources",
+            {"name": "Sales Warehouse", "type": "pg", "options": ds_opts},
+        )
+        assert code == 200, ds
+        print("data_source created id=%s" % ds["id"])
+        ds_id = ds["id"]
+    else:
+        ds_id = ds["id"]
+        code, ds = c.post(
+            "/api/data_sources/%d" % ds_id,
+            {"name": "Sales Warehouse", "type": "pg", "options": ds_opts},
+        )
+        assert code == 200, ds
+        print("data_source reused id=%s" % ds_id)
+
+    # 2. Queries (published, deterministic SQL)
+    queries = [
+        ("Monthly Revenue by Region", "Monthly order totals per region for Q1 2026.", Q1_SQL),
+        ("Orders Missing Region (edge case)", "Edge case: no orders lack a region; expect 0 rows.", Q2_SQL),
+    ]
+    qids = {}
+    code, q_list = c.get("/api/queries")
+    assert code == 200, q_list
+    for name, desc, sql in queries:
+        q = find_by_name(q_list.get("results", []), name)
+        if q is None:
+            code, q = c.post(
+                "/api/queries",
+                {"data_source_id": ds_id, "query": sql, "name": name, "description": desc},
+            )
+            assert code == 200, (name, code, q)
+            print("query created id=%s name=%r" % (q["id"], name))
+        else:
+            code, q = c.post(
+                "/api/queries/%d" % q["id"],
+                {"query": sql, "name": name, "description": desc, "version": q["version"]},
+            )
+            assert code == 200, (name, code, q)
+            print("query reused id=%s name=%r" % (q["id"], name))
+        # publish (drafts are hidden from list views)
+        if q.get("is_draft"):
+            code2, q2 = c.post("/api/queries/%d" % q["id"], {"is_draft": False, "version": q["version"]})
+            assert code2 == 200, q2
+            q = q2
+        qids[name] = q["id"]
+
+    # 3. Execute both queries through the worker (exercises real query path;
+    #    update_latest_result_by_query_hash links results to the queries).
+    for name, _, sql in queries:
+        rid = run_and_attach(c, ds_id, sql, query_id=qids[name], max_age=0)
+        # refresh latest link (create path does this, but re-seed path needs it too)
+        code, q = c.get("/api/queries/%d" % qids[name])
+        assert code == 200, q
+        code, q = c.post(
+            "/api/queries/%d" % qids[name], {"version": q["version"]}
+        )
+        assert code == 200, q
+        print("query executed id=%s result=%s rows" % (qids[name], rid))
+
+    # 4. CHART visualization on the monthly query (update default TABLE or create)
+    q1 = qids["Monthly Revenue by Region"]
+    code, qd = c.get("/api/queries/%d" % q1)
+    assert code == 200, qd
+    chart = next((v for v in qd.get("visualizations", []) if v["type"] == "CHART"), None)
+    if chart is None:
+        # reuse the default TABLE vis slot is not possible; create a CHART vis
+        code, chart = c.post(
+            "/api/visualizations",
+            {
+                "query_id": q1,
+                "name": "Revenue Chart",
+                "description": "",
+                "type": "CHART",
+                "options": CHART_OPTIONS,
+            },
+        )
+        assert code == 200, chart
+        print("visualization created id=%s" % chart["id"])
+    else:
+        code, chart = c.post(
+            "/api/visualizations/%d" % chart["id"],
+            {"name": "Revenue Chart", "options": CHART_OPTIONS},
+        )
+        assert code == 200, chart
+        print("visualization reused id=%s" % chart["id"])
+    chart_id = chart["id"]
+    table_vis = next((v for v in qd.get("visualizations", []) if v["type"] == "TABLE"), None)
+
+    # 5. Dashboard with chart + table widgets (published)
+    code, d_list = c.get("/api/dashboards")
+    assert code == 200, d_list
+    dash = find_by_name(d_list.get("results", []), "Q1 Sales Overview")
+    if dash is None:
+        code, dash = c.post("/api/dashboards", {"name": "Q1 Sales Overview"})
+        assert code == 200, dash
+        print("dashboard created id=%s slug=%s" % (dash["id"], dash.get("slug")))
+    else:
+        print("dashboard reused id=%s slug=%s" % (dash["id"], dash.get("slug")))
+    dash_id = dash["id"]
+    code, full = c.get("/api/dashboards/%d" % dash_id)
+    assert code == 200, full
+    have_vis = {w.get("visualization", {}).get("id") for w in full.get("widgets", [])}
+    if chart_id not in have_vis:
+        code, w = c.post(
+            "/api/widgets",
+            {"dashboard_id": dash_id, "visualization_id": chart_id, "width": 1},
+        )
+        assert code == 200, w
+        print("widget created (chart) id=%s" % w["id"])
+    if table_vis and table_vis["id"] not in have_vis:
+        code, w = c.post(
+            "/api/widgets",
+            {"dashboard_id": dash_id, "visualization_id": table_vis["id"], "width": 1},
+        )
+        assert code == 200, w
+        print("widget created (table) id=%s" % w["id"])
+    code, full = c.get("/api/dashboards/%d" % dash_id)
+    assert code == 200, full
+    if full.get("is_draft"):
+        code, dash = c.post(
+            "/api/dashboards/%d" % dash_id,
+            {"is_draft": False, "version": full["version"]},
+        )
+        assert code == 200, dash
+        print("dashboard published")
+
+    # 6. Deterministic summary (used by verify + evidence)
+    code, q1d = c.get("/api/queries/%d" % q1)
+    assert code == 200, q1d
+    code, q2d = c.get("/api/queries/%d" % qids["Orders Missing Region (edge case)"])
+    assert code == 200, q2d
+    code, dd = c.get("/api/dashboards/%d" % dash_id)
+    assert code == 200, dd
+    code, qr = c.get("/api/query_results/%d" % q1d["latest_query_data_id"])
+    assert code == 200, qr
+    rows = (qr.get("query_result", {}).get("data") or {}).get("rows", [])
+    assert len(rows) == 9, "expected 9 monthly rows, got %d: %s" % (len(rows), json.dumps(qr)[:300])
+    code, qr2 = c.get("/api/query_results/%d" % q2d["latest_query_data_id"])
+    assert code == 200, qr2
+    rows2 = (qr2.get("query_result", {}).get("data") or {}).get("rows", [])
+    assert len(rows2) == 0, "expected 0 edge rows, got %d" % len(rows2)
+    summ = {
+        "data_source": "Sales Warehouse",
+        "queries": [
+            {"id": q1, "name": "Monthly Revenue by Region", "rows": len(rows)},
+            {"id": qids["Orders Missing Region (edge case)"],
+             "name": "Orders Missing Region (edge case)", "rows": len(rows2)},
+        ],
+        "dashboard": {"id": dash_id, "name": "Q1 Sales Overview",
+                      "slug": dd.get("slug"), "widgets": len(dd.get("widgets", []))},
+    }
+    print("SEED_SUMMARY " + json.dumps(summ, sort_keys=True))
+    print("seed OK: 9 monthly rows, edge query 0 rows, dashboard %d widget(s)" % len(dd.get("widgets", [])))
+
+
+if __name__ == "__main__":
+    main()
