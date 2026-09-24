@@ -99,6 +99,7 @@ do_verify() {
   curl --fail --silent -b "$jar" "http://localhost:$PORT/api/data_sources" | grep -q "Sales Warehouse" || { echo "verify FAILED: Sales Warehouse data source missing"; fail=1; }
   curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Monthly Revenue by Region" || { echo "verify FAILED: Monthly Revenue by Region query missing"; fail=1; }
   curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Orders Missing Region" || { echo "verify FAILED: edge-case query missing"; fail=1; }
+  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Region Notes Probe" || { echo "verify FAILED: Region Notes Probe query missing"; fail=1; }
   curl --fail --silent -b "$jar" "http://localhost:$PORT/api/dashboards" | grep -q "Q1 Sales Overview" || { echo "verify FAILED: Q1 Sales Overview dashboard missing"; fail=1; }
   # Q1 query must have a 9-row latest result attached
   local qid rid rows
@@ -106,8 +107,23 @@ do_verify() {
   rid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$qid" | python3 -c "import json,sys; print(json.load(sys.stdin)['latest_query_data_id'])")"
   rows="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/query_results/$rid" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['query_result']['data']['rows']))")"
   [ "$rows" = "9" ] || { echo "verify FAILED: expected 9 monthly rows, got $rows"; fail=1; }
+  # Region Notes Probe must have an 8-row latest result with NULL note cells
+  # and a TABLE visualization with allowHTML enabled on the note column
+  local pqid prid prows
+  pqid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(r['id'] for r in d['results'] if r['name']=='Region Notes Probe'))")"
+  prid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$pqid" | python3 -c "import json,sys; print(json.load(sys.stdin)['latest_query_data_id'])")"
+  prows="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/query_results/$prid" | python3 -c "import json,sys; r=json.load(sys.stdin)['query_result']['data']['rows']; print(len(r) if (len(r)==8 and all(x.get('note') is None for x in r)) else 'bad:%d' % len(r))")"
+  [ "$prows" = "8" ] || { echo "verify FAILED: expected 8 probe rows with NULL note, got $prows"; fail=1; }
+  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$pqid" | python3 -c "
+import json,sys
+q=json.load(sys.stdin)
+assert not q.get('is_draft'), 'probe query is a draft'
+t=next(v for v in q.get('visualizations',[]) if v['type']=='TABLE')
+n=next(c for c in (t.get('options') or {}).get('columns',[]) if c.get('name')=='note')
+assert n.get('allowHTML') is True, 'note column allowHTML not enabled'
+" || { echo "verify FAILED: probe TABLE visualization must set allowHTML on note column"; fail=1; }
   [ "$fail" = 0 ] || return 1
-  echo "==> verify OK: seed state present (Sales Warehouse, 2 queries, Q1 Sales Overview, 9 monthly rows)"
+  echo "==> verify OK: seed state present (Sales Warehouse, 3 queries, Q1 Sales Overview, 9 monthly rows, 8 probe NULL-note rows with allowHTML)"
 }
 
 case "${1:-help}" in
