@@ -12,6 +12,32 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ADMIN_EMAIL="${REDASH_ADMIN_EMAIL:-admin@example.com}"
 ADMIN_NAME="${REDASH_ADMIN_NAME:-Admin}"
 ADMIN_PASSWORD="${REDASH_ADMIN_PASSWORD:-adminadmin123}"
+# Scenario-aware fixture profile. The original db437959 catalog has exactly two
+# queries; only the NULL/HTML table and tags-sort scenarios need the extra
+# Region Notes Probe. Every other scenario and manual run keeps the original
+# two-query catalog. REDASH_SEED_PROFILE explicitly overrides the selection.
+PROBE_SCENARIOS="redash-table-null-allow-html-001 redash-tags-sort-by-name-001"
+
+seed_profile() {
+  local profile="${REDASH_SEED_PROFILE:-}"
+  if [[ -z "${profile}" ]]; then
+    profile="base"
+    local scenario
+    for scenario in ${PROBE_SCENARIOS}; do
+      if [[ "${TESTER_ENV_SCENARIO:-}" == "${scenario}" ]]; then
+        profile="with-probe"
+        break
+      fi
+    done
+  fi
+  case "${profile}" in
+    base|with-probe) printf '%s\n' "${profile}" ;;
+    *)
+      echo "ERROR: REDASH_SEED_PROFILE must be 'base' or 'with-probe' (got '${profile}')" >&2
+      return 1
+      ;;
+  esac
+}
 # Default pools on this host are exhausted, so each run gets its own /24
 # derived deterministically from RUN_ID (default run keeps 10.201.0.0/24).
 if [[ -z "${RUN_ID:-}" || "${RUN_ID}" == "default" ]]; then
@@ -30,6 +56,15 @@ deploy builds editable source (full frontend build), creates DB tables,
   and creates deterministic admin (admin@example.com / adminadmin123).
 seed loads deterministic fixture data via the REST API (seed-engineer owned).
 verify checks the login page serves, form login works, and seed state is present.
+
+Seed profiles:
+  base        original two-query catalog (default for manual/other scenarios)
+  with-probe  adds Region Notes Probe for redash-table-null-allow-html-001
+              and redash-tags-sort-by-name-001
+
+Environment:
+  TESTER_ENV_SCENARIO  scenario id used for automatic profile selection
+  REDASH_SEED_PROFILE  explicit override: base or with-probe
 EOF
 }
 
@@ -75,14 +110,20 @@ deploy() {
 }
 
 do_seed() {
+  local profile
+  profile="$(seed_profile)" || return 1
+  echo "==> Seed profile: ${profile}"
   wait_http "http://localhost:$PORT/login" 24
   echo "==> Loading fixture table seed_sales (18 fixed rows)"
   compose exec --no-TTY postgres psql -U postgres -f - < "$SCRIPT_DIR/seed_fixtures/sales.sql" | tail -2
   echo "==> Seeding via REST API as $ADMIN_EMAIL"
-  python3 "$SCRIPT_DIR/seed_fixtures/seed.py" --base-url "http://localhost:$PORT" --email "$ADMIN_EMAIL" --password "$ADMIN_PASSWORD"
+  python3 "$SCRIPT_DIR/seed_fixtures/seed.py" --profile "$profile" --base-url "http://localhost:$PORT" --email "$ADMIN_EMAIL" --password "$ADMIN_PASSWORD"
 }
 
 do_verify() {
+  local profile
+  profile="$(seed_profile)" || return 1
+  echo "==> Verify profile: ${profile}"
   wait_http "http://localhost:$PORT/login" 24
   echo "==> Checking login page serves"
   curl --fail --silent "http://localhost:$PORT/login" | grep -qi "redash" || { echo "verify FAILED: no redash login page"; return 1; }
@@ -96,10 +137,25 @@ do_verify() {
   echo "==> verify OK: login works at http://localhost:$PORT/"
   # Seed-state assertions (deterministic names/counts; ids may vary across cycles)
   local fail=0
+  local queries_json
   curl --fail --silent -b "$jar" "http://localhost:$PORT/api/data_sources" | grep -q "Sales Warehouse" || { echo "verify FAILED: Sales Warehouse data source missing"; fail=1; }
-  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Monthly Revenue by Region" || { echo "verify FAILED: Monthly Revenue by Region query missing"; fail=1; }
-  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Orders Missing Region" || { echo "verify FAILED: edge-case query missing"; fail=1; }
-  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | grep -q "Region Notes Probe" || { echo "verify FAILED: Region Notes Probe query missing"; fail=1; }
+  queries_json="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries")" || { echo "verify FAILED: queries API unavailable"; return 1; }
+  printf '%s' "$queries_json" | python3 -c '
+import json, sys
+profile = sys.argv[1]
+expected = {"Monthly Revenue by Region", "Orders Missing Region (edge case)"}
+if profile == "with-probe":
+    expected.add("Region Notes Probe")
+data = json.load(sys.stdin)
+names = [row.get("name") for row in data.get("results", [])]
+if len(names) != len(expected) or set(names) != expected:
+    raise SystemExit("catalog mismatch: expected %s, got %s" % (sorted(expected), sorted(names)))
+' "$profile" || { echo "verify FAILED: query catalog does not match ${profile} profile"; fail=1; }
+  printf '%s' "$queries_json" | grep -q "Monthly Revenue by Region" || { echo "verify FAILED: Monthly Revenue by Region query missing"; fail=1; }
+  printf '%s' "$queries_json" | grep -q "Orders Missing Region" || { echo "verify FAILED: edge-case query missing"; fail=1; }
+  if [[ "$profile" == "with-probe" ]]; then
+    printf '%s' "$queries_json" | grep -q "Region Notes Probe" || { echo "verify FAILED: Region Notes Probe query missing"; fail=1; }
+  fi
   curl --fail --silent -b "$jar" "http://localhost:$PORT/api/dashboards" | grep -q "Q1 Sales Overview" || { echo "verify FAILED: Q1 Sales Overview dashboard missing"; fail=1; }
   # Q1 query must have a 9-row latest result attached
   local qid rid rows
@@ -107,14 +163,15 @@ do_verify() {
   rid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$qid" | python3 -c "import json,sys; print(json.load(sys.stdin)['latest_query_data_id'])")"
   rows="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/query_results/$rid" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['query_result']['data']['rows']))")"
   [ "$rows" = "9" ] || { echo "verify FAILED: expected 9 monthly rows, got $rows"; fail=1; }
-  # Region Notes Probe must have an 8-row latest result with NULL note cells
-  # and a TABLE visualization with allowHTML enabled on the note column
-  local pqid prid prows
-  pqid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(r['id'] for r in d['results'] if r['name']=='Region Notes Probe'))")"
-  prid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$pqid" | python3 -c "import json,sys; print(json.load(sys.stdin)['latest_query_data_id'])")"
-  prows="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/query_results/$prid" | python3 -c "import json,sys; r=json.load(sys.stdin)['query_result']['data']['rows']; print(len(r) if (len(r)==8 and all(x.get('note') is None for x in r)) else 'bad:%d' % len(r))")"
-  [ "$prows" = "8" ] || { echo "verify FAILED: expected 8 probe rows with NULL note, got $prows"; fail=1; }
-  curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$pqid" | python3 -c "
+  if [[ "$profile" == "with-probe" ]]; then
+    # Region Notes Probe must have an 8-row latest result with NULL note cells
+    # and a TABLE visualization with allowHTML enabled on the note column
+    local pqid prid prows
+    pqid="$(printf '%s' "$queries_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(r['id'] for r in d['results'] if r['name']=='Region Notes Probe'))")"
+    prid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$pqid" | python3 -c "import json,sys; print(json.load(sys.stdin)['latest_query_data_id'])")"
+    prows="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/query_results/$prid" | python3 -c "import json,sys; r=json.load(sys.stdin)['query_result']['data']['rows']; print(len(r) if (len(r)==8 and all(x.get('note') is None for x in r)) else 'bad:%d' % len(r))")"
+    [ "$prows" = "8" ] || { echo "verify FAILED: expected 8 probe rows with NULL note, got $prows"; fail=1; }
+    curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries/$pqid" | python3 -c "
 import json,sys
 q=json.load(sys.stdin)
 assert not q.get('is_draft'), 'probe query is a draft'
@@ -122,9 +179,18 @@ t=next(v for v in q.get('visualizations',[]) if v['type']=='TABLE')
 n=next(c for c in (t.get('options') or {}).get('columns',[]) if c.get('name')=='note')
 assert n.get('allowHTML') is True, 'note column allowHTML not enabled'
 " || { echo "verify FAILED: probe TABLE visualization must set allowHTML on note column"; fail=1; }
+  fi
   [ "$fail" = 0 ] || return 1
-  echo "==> verify OK: seed state present (Sales Warehouse, 3 queries, Q1 Sales Overview, 9 monthly rows, 8 probe NULL-note rows with allowHTML)"
+  if [[ "$profile" == "with-probe" ]]; then
+    echo "==> verify OK: seed state present (Sales Warehouse, 3 queries, Q1 Sales Overview, 9 monthly rows, 8 probe NULL-note rows with allowHTML)"
+  else
+    echo "==> verify OK: seed state present (Sales Warehouse, 2 queries, Q1 Sales Overview, 9 monthly rows)"
+  fi
 }
+
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+  return 0
+fi
 
 case "${1:-help}" in
   deploy) deploy ;;

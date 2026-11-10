@@ -5,9 +5,15 @@ Creates, via the running server's REST API (session auth as admin):
   data source "Sales Warehouse" (pg -> compose postgres, trust auth, user postgres)
   query "Monthly Revenue by Region" (published, grouped monthly totals)
   query "Orders Missing Region (edge case)" (published, returns 0 rows by design)
+  dashboard "Q1 Sales Overview" (published, chart + table widgets)
+
+The optional "with-probe" profile additionally creates:
   query "Region Notes Probe" (published, 8 rows with NULL text column "note";
     default TABLE visualization has allowHTML enabled on "note")
-  dashboard "Q1 Sales Overview" (published, chart + table widgets)
+
+Profiles keep the original db437959 two-query catalog by default. Only the
+NULL/HTML table and tags-sort scenarios use "with-probe"; the CLI selects the
+profile from TESTER_ENV_SCENARIO or REDASH_SEED_PROFILE.
 
 Idempotent after reset (fresh DB: exact same ids/names). Re-running without
 reset is also safe: existing objects are found by name and updated in place,
@@ -144,6 +150,7 @@ def main():
     ap.add_argument("--base-url", required=True)
     ap.add_argument("--email", required=True)
     ap.add_argument("--password", required=True)
+    ap.add_argument("--profile", choices=("base", "with-probe"), default="base")
     args = ap.parse_args()
 
     c = Client(args.base_url)
@@ -171,15 +178,22 @@ def main():
         assert code == 200, ds
         print("data_source reused id=%s" % ds_id)
 
-    # 2. Queries (published, deterministic SQL)
+    # 2. Queries (published, deterministic SQL). Base keeps the original
+    # db437959 two-query catalog; with-probe adds the NULL/HTML probe fixture.
     queries = [
         ("Monthly Revenue by Region", "Monthly order totals per region for Q1 2026.", Q1_SQL),
         ("Orders Missing Region (edge case)", "Edge case: no orders lack a region; expect 0 rows.", Q2_SQL),
-        ("Region Notes Probe", "Probe NULL text cells with an Allow HTML table column; expect 8 rows, note always NULL.", Q3_SQL),
     ]
+    if args.profile == "with-probe":
+        queries.append(("Region Notes Probe", "Probe NULL text cells with an Allow HTML table column; expect 8 rows, note always NULL.", Q3_SQL))
     qids = {}
     code, q_list = c.get("/api/queries")
     assert code == 200, q_list
+    if args.profile == "base" and find_by_name(q_list.get("results", []), "Region Notes Probe") is not None:
+        raise SystemExit(
+            "Region Notes Probe is present but the base profile expects the original "
+            "two-query catalog; reset the environment or use --profile with-probe"
+        )
     for name, desc, sql in queries:
         q = find_by_name(q_list.get("results", []), name)
         if q is None:
@@ -203,8 +217,8 @@ def main():
             q = q2
         qids[name] = q["id"]
 
-    # 3. Execute both queries through the worker (exercises real query path;
-    #    update_latest_result_by_query_hash links results to the queries).
+    # 3. Execute the profile's queries through the worker (exercises real query
+    #    path; update_latest_result_by_query_hash links results to the queries).
     for name, _, sql in queries:
         rid = run_and_attach(c, ds_id, sql, query_id=qids[name], max_age=0)
         # refresh latest link (create path does this, but re-seed path needs it too)
@@ -245,30 +259,31 @@ def main():
     chart_id = chart["id"]
     table_vis = next((v for v in qd.get("visualizations", []) if v["type"] == "TABLE"), None)
 
-    # 4b. TABLE visualization on the probe query: Allow HTML on the note column.
-    # Deterministic and idempotent: reuse the default TABLE vis slot, preserve
-    # existing column entries, and only flip allowHTML on "note".
-    q3 = qids["Region Notes Probe"]
-    code, q3d = c.get("/api/queries/%d" % q3)
-    assert code == 200, q3d
-    probe_table = next((v for v in q3d.get("visualizations", []) if v["type"] == "TABLE"), None)
-    assert probe_table is not None, "probe query has no TABLE visualization"
-    probe_opts = dict(probe_table.get("options") or {})
-    probe_cols = [dict(col) for col in (probe_opts.get("columns") or [])]
-    have_names = {col.get("name") for col in probe_cols}
-    for missing in ("id", "region", "note"):
-        if missing not in have_names:
-            probe_cols.append({"name": missing})
-    for col in probe_cols:
-        if col.get("name") == "note":
-            col["allowHTML"] = True
-    probe_opts["columns"] = probe_cols
-    code, probe_table = c.post(
-        "/api/visualizations/%d" % probe_table["id"],
-        {"options": probe_opts},
-    )
-    assert code == 200, probe_table
-    print("visualization reused id=%s (probe TABLE, note allowHTML)" % probe_table["id"])
+    # 4b. with-probe only: TABLE visualization on the probe query with Allow
+    # HTML on the note column. Deterministic and idempotent: reuse the default
+    # TABLE vis slot, preserve existing columns, and only flip allowHTML.
+    if args.profile == "with-probe":
+        q3 = qids["Region Notes Probe"]
+        code, q3d = c.get("/api/queries/%d" % q3)
+        assert code == 200, q3d
+        probe_table = next((v for v in q3d.get("visualizations", []) if v["type"] == "TABLE"), None)
+        assert probe_table is not None, "probe query has no TABLE visualization"
+        probe_opts = dict(probe_table.get("options") or {})
+        probe_cols = [dict(col) for col in (probe_opts.get("columns") or [])]
+        have_names = {col.get("name") for col in probe_cols}
+        for missing in ("id", "region", "note"):
+            if missing not in have_names:
+                probe_cols.append({"name": missing})
+        for col in probe_cols:
+            if col.get("name") == "note":
+                col["allowHTML"] = True
+        probe_opts["columns"] = probe_cols
+        code, probe_table = c.post(
+            "/api/visualizations/%d" % probe_table["id"],
+            {"options": probe_opts},
+        )
+        assert code == 200, probe_table
+        print("visualization reused id=%s (probe TABLE, note allowHTML)" % probe_table["id"])
 
     # 5. Dashboard with chart + table widgets (published)
     code, d_list = c.get("/api/dashboards")
@@ -323,36 +338,43 @@ def main():
     assert code == 200, qr2
     rows2 = (qr2.get("query_result", {}).get("data") or {}).get("rows", [])
     assert len(rows2) == 0, "expected 0 edge rows, got %d" % len(rows2)
-    code, q3d = c.get("/api/queries/%d" % qids["Region Notes Probe"])
-    assert code == 200, q3d
-    code, qr3 = c.get("/api/query_results/%d" % q3d["latest_query_data_id"])
-    assert code == 200, qr3
-    rows3 = (qr3.get("query_result", {}).get("data") or {}).get("rows", [])
-    assert len(rows3) == 8, "expected 8 probe rows, got %d" % len(rows3)
-    assert all(r.get("note") is None for r in rows3), "expected note NULL in every probe row"
-    probe_table_check = next((v for v in q3d.get("visualizations", []) if v["type"] == "TABLE"), None)
-    assert probe_table_check is not None, "probe query has no TABLE visualization"
-    note_col = next(
-        (col for col in ((probe_table_check.get("options") or {}).get("columns") or [])
-         if col.get("name") == "note"),
-        None,
-    )
-    assert note_col is not None and note_col.get("allowHTML") is True, \
-        "probe TABLE visualization must set allowHTML on the note column"
+    query_summary = [
+        {"id": q1, "name": "Monthly Revenue by Region", "rows": len(rows)},
+        {"id": qids["Orders Missing Region (edge case)"],
+         "name": "Orders Missing Region (edge case)", "rows": len(rows2)},
+    ]
+    if args.profile == "with-probe":
+        code, q3d = c.get("/api/queries/%d" % qids["Region Notes Probe"])
+        assert code == 200, q3d
+        code, qr3 = c.get("/api/query_results/%d" % q3d["latest_query_data_id"])
+        assert code == 200, qr3
+        rows3 = (qr3.get("query_result", {}).get("data") or {}).get("rows", [])
+        assert len(rows3) == 8, "expected 8 probe rows, got %d" % len(rows3)
+        assert all(r.get("note") is None for r in rows3), "expected note NULL in every probe row"
+        probe_table_check = next((v for v in q3d.get("visualizations", []) if v["type"] == "TABLE"), None)
+        assert probe_table_check is not None, "probe query has no TABLE visualization"
+        note_col = next(
+            (col for col in ((probe_table_check.get("options") or {}).get("columns") or [])
+             if col.get("name") == "note"),
+            None,
+        )
+        assert note_col is not None and note_col.get("allowHTML") is True, \
+            "probe TABLE visualization must set allowHTML on the note column"
+        query_summary.append(
+            {"id": qids["Region Notes Probe"], "name": "Region Notes Probe", "rows": len(rows3)}
+        )
     summ = {
         "data_source": "Sales Warehouse",
-        "queries": [
-            {"id": q1, "name": "Monthly Revenue by Region", "rows": len(rows)},
-            {"id": qids["Orders Missing Region (edge case)"],
-             "name": "Orders Missing Region (edge case)", "rows": len(rows2)},
-            {"id": qids["Region Notes Probe"],
-             "name": "Region Notes Probe", "rows": len(rows3)},
-        ],
+        "profile": args.profile,
+        "queries": query_summary,
         "dashboard": {"id": dash_id, "name": "Q1 Sales Overview",
                       "slug": dd.get("slug"), "widgets": len(dd.get("widgets", []))},
     }
     print("SEED_SUMMARY " + json.dumps(summ, sort_keys=True))
-    print("seed OK: 9 monthly rows, edge query 0 rows, probe 8 NULL-note rows, dashboard %d widget(s)" % len(dd.get("widgets", [])))
+    if args.profile == "with-probe":
+        print("seed OK: 9 monthly rows, edge query 0 rows, probe 8 NULL-note rows, dashboard %d widget(s)" % len(dd.get("widgets", [])))
+    else:
+        print("seed OK: 9 monthly rows, edge query 0 rows, dashboard %d widget(s)" % len(dd.get("widgets", [])))
 
 
 if __name__ == "__main__":
