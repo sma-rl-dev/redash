@@ -126,17 +126,17 @@ def wait_job(client, job_id, tries=60):
     raise SystemExit("query execution timed out (job %s)" % job_id)
 
 
-def run_and_attach(client, ds_id, sql, query_id=None, max_age=0):
+def run_and_attach(client, ds_id, sql, query_id=None, max_age=0, apply_auto_limit=False):
     """Execute SQL through the worker; optionally attach result to a query."""
-    code, res = client.post(
-        "/api/query_results",
-        {
-            "data_source_id": ds_id,
-            "query": sql,
-            "max_age": max_age,
-            "query_id": query_id or "adhoc",
-        },
-    )
+    payload = {
+        "data_source_id": ds_id,
+        "query": sql,
+        "max_age": max_age,
+        "query_id": query_id or "adhoc",
+    }
+    if apply_auto_limit:
+        payload["apply_auto_limit"] = True
+    code, res = client.post("/api/query_results", payload)
     if code != 200:
         raise SystemExit("query_results failed: %s %s" % (code, res))
     job = res["job"]
@@ -229,6 +229,17 @@ def main():
         )
         assert code == 200, q
         print("query executed id=%s result=%s rows" % (qids[name], rid))
+
+    # Extra result for the Monthly Revenue SQL executed with the UI default
+    # apply_auto_limit=True. New queries created in the UI carry
+    # options.apply_auto_limit=True, so their query_hash covers the SQL with
+    # LIMIT 1000 appended and the save-time lookup
+    # (update_latest_result_by_query_hash) only matches a result stored under
+    # that same limited hash. Without this row, a UI-saved copy of the exact
+    # seeded SQL gets latest_query_data_id NULL ("Query has no result").
+    # LIMIT 1000 does not truncate the 9 monthly rows.
+    rid = run_and_attach(c, ds_id, Q1_SQL, max_age=0, apply_auto_limit=True)
+    print("query executed (auto-limit variant) result=%s" % rid)
 
     # 4. CHART visualization on the monthly query (update default TABLE or create)
     q1 = qids["Monthly Revenue by Region"]
