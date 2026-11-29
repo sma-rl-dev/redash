@@ -50,6 +50,14 @@ CHART_OPTIONS = {
     "columnMapping": {"month": "x", "total": "y", "region": "series"},
 }
 
+# Dashboard grid is 12 columns wide (client/app/config/dashboard-grid-options);
+# widget sizes mirror each viz type's UI defaults (viz-lib chart/table).
+# Widgets MUST carry options.position: without it both widgets default to the
+# same cell and overlap exactly, so the dashboard page shows only the table
+# with the chart hidden underneath it.
+CHART_WIDGET_POS = {"col": 0, "row": 0, "sizeX": 6, "sizeY": 8}
+TABLE_WIDGET_POS = {"col": 6, "row": 0, "sizeX": 6, "sizeY": 14}
+
 
 class Client:
     def __init__(self, base):
@@ -78,6 +86,9 @@ class Client:
 
     def post(self, path, data):
         return self._req("POST", path, data)
+
+    def delete(self, path):
+        return self._req("DELETE", path)
 
     def login(self, email, password):
         with self.opener.open(self.base + "/login", timeout=30) as resp:
@@ -296,7 +307,9 @@ def main():
         assert code == 200, probe_table
         print("visualization reused id=%s (probe TABLE, note allowHTML)" % probe_table["id"])
 
-    # 5. Dashboard with chart + table widgets (published)
+    # 5. Dashboard with chart + table widgets (published). Each widget gets an
+    # explicit grid position; without options.position both widgets land on
+    # the same cell and the chart is hidden under the table on the page.
     code, d_list = c.get("/api/dashboards")
     assert code == 200, d_list
     dash = find_by_name(d_list.get("results", []), "Q1 Sales Overview")
@@ -307,23 +320,34 @@ def main():
     else:
         print("dashboard reused id=%s slug=%s" % (dash["id"], dash.get("slug")))
     dash_id = dash["id"]
+    want_widgets = [(chart_id, dict(CHART_WIDGET_POS))]
+    if table_vis:
+        want_widgets.append((table_vis["id"], dict(TABLE_WIDGET_POS)))
     code, full = c.get("/api/dashboards/%d" % dash_id)
     assert code == 200, full
-    have_vis = {w.get("visualization", {}).get("id") for w in full.get("widgets", [])}
-    if chart_id not in have_vis:
-        code, w = c.post(
-            "/api/widgets",
-            {"dashboard_id": dash_id, "visualization_id": chart_id, "width": 1},
+    for viz_id, pos in want_widgets:
+        same = [w for w in full.get("widgets", [])
+                if (w.get("visualization") or {}).get("id") == viz_id]
+        keep = next(
+            (w for w in same
+             if all(((w.get("options") or {}).get("position") or {}).get(k) == v
+                    for k, v in pos.items())),
+            None,
         )
-        assert code == 200, w
-        print("widget created (chart) id=%s" % w["id"])
-    if table_vis and table_vis["id"] not in have_vis:
-        code, w = c.post(
-            "/api/widgets",
-            {"dashboard_id": dash_id, "visualization_id": table_vis["id"], "width": 1},
-        )
-        assert code == 200, w
-        print("widget created (table) id=%s" % w["id"])
+        for w in same:
+            if keep is not None and w["id"] == keep["id"]:
+                continue
+            code, _ = c.delete("/api/widgets/%d" % w["id"])
+            assert code in (200, 204), (w["id"], code)
+            print("widget removed (stale/duplicate) id=%s" % w["id"])
+        if keep is None:
+            code, w = c.post(
+                "/api/widgets",
+                {"dashboard_id": dash_id, "visualization_id": viz_id,
+                 "width": 1, "options": {"position": pos}},
+            )
+            assert code == 200, w
+            print("widget created id=%s viz=%s pos=%s" % (w["id"], viz_id, pos))
     code, full = c.get("/api/dashboards/%d" % dash_id)
     assert code == 200, full
     if full.get("is_draft"):
@@ -341,6 +365,10 @@ def main():
     assert code == 200, q2d
     code, dd = c.get("/api/dashboards/%d" % dash_id)
     assert code == 200, dd
+    wtypes = sorted((w.get("visualization") or {}).get("type")
+                    for w in dd.get("widgets", []))
+    assert wtypes == ["CHART", "TABLE"], \
+        "expected CHART+TABLE dashboard widgets, got %s" % wtypes
     code, qr = c.get("/api/query_results/%d" % q1d["latest_query_data_id"])
     assert code == 200, qr
     rows = (qr.get("query_result", {}).get("data") or {}).get("rows", [])
@@ -379,7 +407,8 @@ def main():
         "profile": args.profile,
         "queries": query_summary,
         "dashboard": {"id": dash_id, "name": "Q1 Sales Overview",
-                      "slug": dd.get("slug"), "widgets": len(dd.get("widgets", []))},
+                      "slug": dd.get("slug"), "widgets": len(dd.get("widgets", [])),
+                      "widget_types": wtypes},
     }
     print("SEED_SUMMARY " + json.dumps(summ, sort_keys=True))
     if args.profile == "with-probe":

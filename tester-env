@@ -157,6 +157,12 @@ if len(names) != len(expected) or set(names) != expected:
     printf '%s' "$queries_json" | grep -q "Region Notes Probe" || { echo "verify FAILED: Region Notes Probe query missing"; fail=1; }
   fi
   curl --fail --silent -b "$jar" "http://localhost:$PORT/api/dashboards" | grep -q "Q1 Sales Overview" || { echo "verify FAILED: Q1 Sales Overview dashboard missing"; fail=1; }
+  # Q1 dashboard must embed the Revenue Chart widget in its own grid cell
+  # (position-less seed widgets overlap and the chart hides under the table)
+  local did dtype
+  did="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/dashboards" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(r['id'] for r in d['results'] if r['name']=='Q1 Sales Overview'))")"
+  dtype="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/dashboards/$did" | python3 -c "import json,sys; d=json.load(sys.stdin); print(' '.join(sorted((w.get('visualization') or {}).get('type','?') for w in d.get('widgets',[]))))")"
+  [ "$dtype" = "CHART TABLE" ] || { echo "verify FAILED: Q1 dashboard widgets must be CHART+TABLE, got '$dtype'"; fail=1; }
   # Q1 query must have a 9-row latest result attached
   local qid rid rows
   qid="$(curl --fail --silent -b "$jar" "http://localhost:$PORT/api/queries" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(r['id'] for r in d['results'] if r['name']=='Monthly Revenue by Region'))")"
